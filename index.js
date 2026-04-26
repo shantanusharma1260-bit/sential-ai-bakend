@@ -30,19 +30,34 @@ app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
+// Simple in-memory store for user contacts (in a real app, use a database)
+const userContactsStore = {};
+
 // Endpoint to get high-risk zones (Safety Heatmap data)
-app.get('/api/heatmaps', (req, res) => {
+app.get('/api/risk-zones', (req, res) => {
   res.json({ zones: mockHighRiskZones });
 });
 
 // Endpoint for Emergency SOS
 app.post('/api/emergency', async (req, res) => {
-  const { location, timestamp, user, contacts } = req.body;
-  const userName = user || 'Your contact';
+  let { location, timestamp, user, contacts } = req.body;
+  const userName = user || 'App User';
+  const userKey = user || 'default';
+
+  // 1. If contacts are provided, SAVE them for this user
+  if (contacts && contacts.length > 0) {
+    userContactsStore[userKey] = contacts;
+  } 
+  // 2. If contacts are NOT provided (e.g. from native shake), try to use the SAVED ones
+  else if (userContactsStore[userKey]) {
+    contacts = userContactsStore[userKey];
+    console.log(`[BACKEND] Using saved contacts for ${userKey}`);
+  }
+
   console.log(`\n[EMERGENCY SOS] Triggered by ${userName} at ${location?.lat}, ${location?.lng}`);
   
   if (contacts && contacts.length > 0) {
-    console.log(`[ALERTING CONTACTS] Sending SMS and Automated Call...`);
+    console.log(`[ALERTING CONTACTS] Sending SMS and Automated Call to ${contacts.length} people...`);
     
     // The SMS message we will send
     const mapLink = `https://www.google.com/maps/search/?api=1&query=${location.lat},${location.lng}`;
@@ -60,33 +75,32 @@ app.post('/api/emergency', async (req, res) => {
             from: process.env.TWILIO_PHONE_NUMBER,
             to: c.phone
           });
-          console.log(`  ✅ SMS successfully sent to ${c.name} (${c.phone}) - SID: ${message.sid}`);
+          console.log(`  ✅ SMS successfully sent to ${c.name} (${c.phone})`);
         } catch (error) {
           console.error(`  ❌ Failed to send SMS to ${c.name} (${c.phone}): ${error.message}`);
         }
 
         // 2. Initiate the Voice Call
         try {
-          const call = await twilioClient.calls.create({
+          await twilioClient.calls.create({
             twiml: twiml,
             to: c.phone,
             from: process.env.TWILIO_PHONE_NUMBER
           });
-          console.log(`  📞 Automated Call initiated to ${c.name} (${c.phone}) - SID: ${call.sid}`);
+          console.log(`  📞 Automated Call initiated to ${c.name} (${c.phone})`);
         } catch (error) {
           console.error(`  ❌ Failed to call ${c.name} (${c.phone}): ${error.message}`);
         }
       } else {
         // Fallback log if Twilio isn't set up yet
         console.log(`  -> (SIMULATED SMS) to ${c.name}: ${messageBody}`);
-        console.log(`  -> (SIMULATED CALL) to ${c.name}: "Emergency Alert! ${userName} has activated SOS..."`);
       }
     }
   } else {
-    console.log(`[ALERTING] No trusted contacts configured. Dispatching local emergency services only.`);
+    console.log(`[ALERTING] No trusted contacts found for ${userKey}. Please add them in the app first!`);
   }
   
-  res.json({ success: true, message: 'Emergency alerts and calls dispatched.', incidentId: Date.now() });
+  res.json({ success: true, message: 'Emergency alerts dispatched.', contactsCount: contacts?.length || 0 });
 });
 
 // ─── Sentinel AI Safety Assistant ────────────────────────────────────────────
