@@ -1,5 +1,7 @@
 const express = require('express');
 const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
 require('dotenv').config();
 const twilio = require('twilio');
 
@@ -9,10 +11,18 @@ const PORT = process.env.PORT || 5000;
 app.use(cors());
 app.use(express.json());
 
-// Initialize Twilio Client (will only work if keys are provided in .env)
 const twilioClient = process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN
   ? twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN)
   : null;
+
+// Smart Formatter for International Numbers (Twilio requirement)
+const formatPhone = (phone) => {
+  if (!phone) return "";
+  let cleaned = phone.toString().replace(/\s/g, '').replace(/-/g, '');
+  if (cleaned.length === 10) return `+91${cleaned}`; // Default to India for 10-digit numbers
+  if (!cleaned.startsWith('+')) return `+${cleaned}`;
+  return cleaned;
+};
 
 // Mock Data for High Risk Zones (New Delhi, India)
 const mockHighRiskZones = [
@@ -30,12 +40,40 @@ app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
-// Simple in-memory store for user contacts (in a real app, use a database)
-const userContactsStore = {};
+// File-based persistent store for user contacts (survives server restarts)
+const CONTACTS_FILE = path.join(__dirname, 'contacts_store.json');
+
+const loadContacts = () => {
+  try {
+    if (fs.existsSync(CONTACTS_FILE)) {
+      return JSON.parse(fs.readFileSync(CONTACTS_FILE, 'utf8'));
+    }
+  } catch (e) { console.error('Error loading contacts:', e.message); }
+  return {};
+};
+
+const saveContacts = (store) => {
+  try {
+    fs.writeFileSync(CONTACTS_FILE, JSON.stringify(store, null, 2));
+  } catch (e) { console.error('Error saving contacts:', e.message); }
+};
+
+let userContactsStore = loadContacts();
+console.log('[STARTUP] Loaded contacts for users:', Object.keys(userContactsStore));
 
 // Endpoint to get high-risk zones (Safety Heatmap data)
 app.get('/api/risk-zones', (req, res) => {
   res.json({ zones: mockHighRiskZones });
+});
+
+// Debug endpoint to verify config (remove in production)
+app.get('/api/debug', (req, res) => {
+  res.json({
+    twilioConfigured: !!(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER),
+    twilioPhone: process.env.TWILIO_PHONE_NUMBER || 'NOT SET',
+    storedUsers: Object.keys(loadContacts()),
+    contacts: loadContacts()
+  });
 });
 
 // Endpoint for Emergency SOS
@@ -44,14 +82,19 @@ app.post('/api/emergency', async (req, res) => {
   const userName = user || 'App User';
   const userKey = user || 'default';
 
-  // 1. If contacts are provided, SAVE them for this user
+  // 1. If contacts are provided, SAVE them persistently for this user
   if (contacts && contacts.length > 0) {
     userContactsStore[userKey] = contacts;
+    saveContacts(userContactsStore);
+    console.log(`[BACKEND] Saved ${contacts.length} contacts for ${userKey}`);
   } 
-  // 2. If contacts are NOT provided (e.g. from native shake), try to use the SAVED ones
-  else if (userContactsStore[userKey]) {
-    contacts = userContactsStore[userKey];
-    console.log(`[BACKEND] Using saved contacts for ${userKey}`);
+  // 2. If contacts are NOT provided (e.g. from native shake), use the SAVED ones
+  else {
+    userContactsStore = loadContacts(); // reload fresh from file
+    contacts = userContactsStore[userKey] || [];
+    if (contacts.length > 0) {
+      console.log(`[BACKEND] Using ${contacts.length} saved contacts for ${userKey}`);
+    }
   }
 
   console.log(`\n[EMERGENCY SOS] Triggered by ${userName} at ${location?.lat}, ${location?.lng}`);
@@ -67,33 +110,34 @@ app.post('/api/emergency', async (req, res) => {
     const twiml = `<Response><Say voice="alice" language="en-IN">Emergency Alert! ${userName} has activated the Sentinel SOS. They may be in immediate danger. Please check your SMS immediately for their live GPS location. I repeat, this is an emergency alert.</Say></Response>`;
 
     for (const c of contacts) {
+      const formattedTo = formatPhone(c.phone);
       if (twilioClient && process.env.TWILIO_PHONE_NUMBER) {
         // 1. Send the SMS
         try {
           const message = await twilioClient.messages.create({
             body: messageBody,
             from: process.env.TWILIO_PHONE_NUMBER,
-            to: c.phone
+            to: formattedTo
           });
-          console.log(`  ✅ SMS successfully sent to ${c.name} (${c.phone})`);
+          console.log(`  ✅ SMS successfully sent to ${c.name} (${formattedTo})`);
         } catch (error) {
-          console.error(`  ❌ Failed to send SMS to ${c.name} (${c.phone}): ${error.message}`);
+          console.error(`  ❌ Failed to send SMS to ${c.name} (${formattedTo}): ${error.message}`);
         }
 
         // 2. Initiate the Voice Call
         try {
           await twilioClient.calls.create({
             twiml: twiml,
-            to: c.phone,
+            to: formattedTo,
             from: process.env.TWILIO_PHONE_NUMBER
           });
-          console.log(`  📞 Automated Call initiated to ${c.name} (${c.phone})`);
+          console.log(`  📞 Automated Call initiated to ${c.name} (${formattedTo})`);
         } catch (error) {
-          console.error(`  ❌ Failed to call ${c.name} (${c.phone}): ${error.message}`);
+          console.error(`  ❌ Failed to call ${c.name} (${formattedTo}): ${error.message}`);
         }
       } else {
         // Fallback log if Twilio isn't set up yet
-        console.log(`  -> (SIMULATED SMS) to ${c.name}: ${messageBody}`);
+        console.log(`  -> (SIMULATED SMS) to ${c.name} (${formattedTo}): ${messageBody}`);
       }
     }
   } else {
